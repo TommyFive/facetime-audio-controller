@@ -39,6 +39,13 @@ def locked():
         raise RuntimeError("UNRECOGNIZED_GUI_STATE; refusing GUI action")
     return value=="GUI_LOCKED"
 
+def kvm_configured():
+    try:
+        import facetime_runtime as runtime
+        return bool(runtime.nanokvm_endpoint())
+    except ModuleNotFoundError:
+        return pathlib.Path(KVM_PY).is_file() and pathlib.Path(KVM_UI).is_file()
+
 def invoke(cmd,timeout,run_id=None):
     env=dict(os.environ)
     if run_id:env["FACETIME_TXN_RUN_ID"]=run_id
@@ -86,7 +93,7 @@ def priority_action(action,timeout):
         # Let the outgoing runner see the interrupt and cancel its own
         # in-flight NanoKVM helper before the emergency action's UI lock.
         if before["active"]:time.sleep(.35)
-        if locked():
+        if kvm_configured() or locked():
             if action=="hangup":
                 invoke([KVM_PY,KVM_UI,"hangup","--timeout",str(timeout)],
                        timeout+55)
@@ -110,7 +117,7 @@ def manual_confirm(timeout):
         run_id=entry["run_id"]
         try:
             txn.update(run_id,"CONFIRMING")
-            if locked():
+            if kvm_configured() or locked():
                 invoke([KVM_PY,KVM_UI,"confirm","--timeout",str(timeout),
                         "--fast-return"],timeout+45,run_id=run_id)
             else:
@@ -131,12 +138,13 @@ def manual_recover():
         rid=entry["run_id"]
         try:
             txn.update(rid,"RECOVERING")
-            if locked():
+            if kvm_configured() or locked():
                 invoke([KVM_PY,KVM_UI,"recover"],70,run_id=rid)
             else:
                 status=subprocess.run([SCRIPT,"--status"],capture_output=True,text=True,timeout=15)
                 if status.returncode or "STATE=NO_CALL_UI" not in status.stdout:
                     raise RuntimeError("UNLOCKED_RECOVERY_NOT_IDLE")
+                invoke([KVM_PY,KVM_UI,"native-idle"],20,run_id=rid)
             txn.update(rid,"DONE",recovered=True)
             log("RECOVERY_VERIFIED_IDLE")
             return 0

@@ -513,7 +513,7 @@ def hangup(bridge,detector,tmp,timeout=18,recover_held=True):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=["inspect","preflight","recover","confirm","cancel-pending","hangup","dismiss-unavailable"])
+    parser.add_argument("action",choices=["inspect","native-idle","preflight","recover","confirm","cancel-pending","hangup","dismiss-unavailable"])
     parser.add_argument("--timeout",type=float,default=None)
     parser.add_argument("--fast-return",action="store_true")
     parser.add_argument("--no-cancel-on-timeout",action="store_true")
@@ -521,6 +521,10 @@ def main():
     args=parser.parse_args()
     timeout=args.timeout if args.timeout is not None else (20 if args.action=="confirm" else 18)
     if not 3<=timeout<=180:parser.error("--timeout must be 3..180 seconds")
+    if args.action=="native-idle":
+        require_idle_call_center()
+        log("NATIVE_IDLE_VERIFIED")
+        return 0
     bridge=load("nanokvm_https_mcp","nanokvm-mcp-bridge.py")
     detector=load("nanokvm_vision_detector","nanokvm-popup-detector.py")
     wake()
@@ -535,8 +539,12 @@ def main():
             if args.action=="preflight":
                 ensure_none(bridge,detector,folder);return 0
             if args.action=="recover":
-                recover(bridge,detector,folder);return 0
+                require_idle_call_center()
+                recover(bridge,detector,folder)
+                require_idle_call_center()
+                log("NATIVE_IDLE_VERIFIED");return 0
             if args.action=="confirm":
+                require_idle_call_center()
                 confirm(bridge,detector,folder,timeout,args.fast_return,
                         not args.no_cancel_on_timeout);return 0
             if args.action=="cancel-pending":
@@ -544,10 +552,13 @@ def main():
                 return 0
             if args.action=="dismiss-unavailable":
                 dismiss_unavailable(bridge,detector,folder)
-                return 0
+                require_idle_call_center()
+                log("NATIVE_IDLE_VERIFIED");return 0
             if args.action=="hangup":
                 hangup(bridge,detector,folder,timeout,not args.no_recover_held)
-                return 0
+                stable_quiescence(bridge,detector,folder,seconds=3.5)
+                require_idle_call_center()
+                log("NATIVE_IDLE_VERIFIED");return 0
     return 75
 
 if __name__=="__main__":

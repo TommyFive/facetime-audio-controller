@@ -1,5 +1,13 @@
 # Changelog
 
+## 3.2.3 — microphone preflight and AX reliability (2026-12-02)
+
+- Require same-context microphone authorization before dialing; expose TCC and Full Keyboard Access diagnostics.
+- Safely fall back to configured NanoKVM when AX is inaccessible.
+- Require native idle for visual recovery and cleanup.
+- Document the macOS notification AX regression and operator workaround.
+
+
 ## 3.2.2 — lockscreen and audio recovery reliability (2026-11-28)
 
 - Classify each notification using OCR and verified button geometry; permit a unique pending recipient card alongside stale unavailable cards, while rejecting multiple pending or unknown cards.

@@ -99,11 +99,14 @@ def _exec(action: str, args: list[str], timeout: int, request_id: str | None = N
         state, code = "busy", "LOCK_BUSY"
     elif "CALL_UNAVAILABLE" in combined:
         state, code = "recipient_unavailable", "CALL_UNAVAILABLE"
-    if "ACCESSIBILITY_PERMISSION_DENIED" in combined or "-25211" in combined:
+    mic_error=re.search(r"MICROPHONE_PERMISSION_(NOT_DETERMINED|DENIED|RESTRICTED|UNKNOWN)",combined)
+    if mic_error and p.returncode!=0:
+        state,code="permission_denied","MICROPHONE_PERMISSION_"+mic_error.group(1)
+    elif ("ACCESSIBILITY_PERMISSION_DENIED" in combined or "-25211" in combined) and p.returncode!=0:
         state, code = "permission_denied", "ACCESSIBILITY_PERMISSION_DENIED"
-    elif "NANOKVM_ACCESS_DENIED" in combined:
+    elif "NANOKVM_ACCESS_DENIED" in combined and p.returncode!=0:
         state, code = "permission_denied", "NANOKVM_ACCESS_DENIED"
-    elif "PERMISSION_CHECK" in combined or "ACCESSIBILITY_CHECK_FAILED" in combined:
+    elif ("PERMISSION_CHECK" in combined or "ACCESSIBILITY_CHECK_FAILED" in combined) and p.returncode!=0:
         state, code = "permission_unavailable", "PERMISSION_CHECK_FAILED"
     if "AUDIO_ROUTE_HUNG" in combined:
         state, code = "audio_route_unavailable", "AUDIO_ROUTE_HUNG"
@@ -228,7 +231,7 @@ def facetime_health() -> dict[str, Any]:
     if exists and executable:
         try:
             proc = _run_bounded([sys.executable, str(ROOT/"facetime-permissions.py")],
-                                timeout=35, cwd=ROOT)
+                                timeout=58, cwd=ROOT)
             permission = json.loads(proc.stdout.strip().splitlines()[-1])
             if proc.returncode != 0:
                 permission["ok"] = False
@@ -241,6 +244,13 @@ def facetime_health() -> dict[str, Any]:
                 permissions_code=permission.get("code"),
                 permissions_message=permission.get("message"),
                 gui_mode=permission.get("mode"),
+                ui_backend=permission.get("backend"),
+                ui_permissions_ok=permission.get("ui_permissions_ok"),
+                full_keyboard_access=permission.get("full_keyboard_access"),
+                microphone_status=permission.get("microphone_status","unknown"),
+                audio_permissions_verified=permission.get("audio_permissions_verified") is True,
+                ax_code=permission.get("ax_code"),
+                kvm_configured=permission.get("kvm_configured"),
                 sdk="mcp-python-2", transport="stdio")
 
 @mcp.tool()
