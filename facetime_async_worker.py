@@ -82,7 +82,7 @@ def run(request_id):
                 time.sleep(2)
             rc=proc.returncode
         raw=log_path.read_text(errors="replace")
-        call_started="DIAL_REQUESTED" in raw or "CONNECTED event=" in raw
+        call_started="DIAL_START" in raw or "DIAL_REQUESTED" in raw or "CONNECTED event=" in raw
         completed=(rc==0 and "PLAY_END" in raw and "HANGUP_OK" in raw
                    and "CALL_COMPLETED" in raw and "CONNECTED event=" in raw)
         provider=None
@@ -103,7 +103,12 @@ def run(request_id):
                    call_connected_observed="CONNECTED event=" in raw,
                    tts_provider_used=provider,tts_fallback=fallback,
                    controller_exit=rc,cleanup=remediate,completed_at=time.time(),
-                   error="CONTROLLER_INCOMPLETE")
+                   error=next((code for code in (
+                       "MICROPHONE_PERMISSION_NOT_DETERMINED","MICROPHONE_PERMISSION_DENIED",
+                       "MICROPHONE_PERMISSION_RESTRICTED","MICROPHONE_PERMISSION_UNKNOWN",
+                       "PERMISSION_CHECK_TIMEOUT","ACCESSIBILITY_PERMISSION_DENIED",
+                       "NANOKVM_ACCESS_DENIED","CALL_UNAVAILABLE") if code in raw),
+                       "CONTROLLER_INCOMPLETE"))
     except BaseException as exc:
         if proc is not None and proc.poll() is None:
             try:os.killpg(proc.pid,signal.SIGTERM)

@@ -143,6 +143,7 @@ def dismiss_unavailable_popup(run_id):
         status, _ = guarded([SCRIPT, "--status"], 12, run_id,
                             "AX unavailable dismissal verification")
         if "STATE=NO_CALL_UI" in status:
+            native_idle(run_id)
             return
         time.sleep(.35)
     raise RuntimeError("UNAVAILABLE_DISMISS_UNVERIFIED")
@@ -276,7 +277,7 @@ def kvm(args, timeout, label, run_id):
                 ("PREFLIGHT_CLEAR","CONFIRM_CLICK_SENT","CONFIRM_SENT_FAST",
                  "CONFIRM_UNIQUE_PENDING_WITH_STALE_UNAVAILABLE",
                  "PENDING_CANCELLED_VERIFIED","RECOVERY_ALL_CARDS_CLEARED",
-                 "RECOVERY_IDLE_VERIFIED","QUIESCENT_EMPTY",
+                 "RECOVERY_IDLE_VERIFIED","QUIESCENT_EMPTY","NATIVE_IDLE_VERIFIED",
                  "RECOVERY_NOTIFICATION_RESET_SENT","RECOVERY_NOTIFICATION_RESET_VERIFIED",
                  "HANGUP_CLICK_SENT","HANGUP_VERIFIED","HANGUP_ALREADY_CLEAR",
                  "HANGUP_CANCELLED_PENDING_INSTEAD","RESUME_HELD_CLICK_SENT",
@@ -292,22 +293,51 @@ def refresh_gui_state(previous):
     return current
 
 
-def verified_hangup(run_id, timeout, previous):
+def native_idle(run_id):
+    guarded([KVM_PYTHON,KVM_UI,"native-idle"],20,run_id,"native idle verification")
+
+
+def verified_hangup(run_id, timeout, previous, use_kvm=False, kvm_available=False):
     current=refresh_gui_state(previous)
-    if current=="GUI_UNLOCKED":
+    if not use_kvm and current=="GUI_UNLOCKED":
         try:
             guarded([SCRIPT,"--_hangup-ax"],34,run_id,"AX hangup",
                     env={"FACETIME_INTERNAL_HANGUP":run_id})
-            return
         except txn.Interrupted:
             raise
         except (RuntimeError, subprocess.TimeoutExpired):
             txn.check(run_id)
-            if refresh_gui_state(current)!="GUI_LOCKED":
+            if not kvm_available and refresh_gui_state(current)!="GUI_LOCKED":
                 raise
             log("AX_HANGUP_FALLBACK_NANOKVM")
-    kvm(["hangup","--timeout",str(timeout)],timeout+36,
+        else:
+            if kvm_available:
+                kvm(["recover"],85,"post-AX visual/native idle verification",run_id)
+            else:
+                native_idle(run_id)
+            return
+    kvm(["hangup","--timeout",str(timeout)],timeout+45,
         "NanoKVM verified hangup",run_id)
+
+
+def ax_dial_with_fallback(run_id, timeout, kvm_available):
+    """Reuse only an explicitly unclicked card; never issue a second URL."""
+    try:
+        guarded([SCRIPT,"--_dial-ax"],28,run_id,"AX confirmed dial",
+                env={"FACETIME_INTERNAL_RUN_ID":run_id})
+        return False
+    except txn.Interrupted:
+        raise
+    except RuntimeError as err:
+        if not kvm_available or "no uniquely matching FaceTime prompt detected after 12 checks" not in str(err):
+            raise
+        txn.check(run_id)
+        log("AX_NO_CLICK_CONFIRMED_FALLBACK_NANOKVM")
+        txn.update(run_id,"CONFIRMING")
+        kvm(["confirm","--timeout",str(timeout),"--fast-return","--no-cancel-on-timeout"],
+            timeout+45,"NanoKVM confirmation of existing request",run_id)
+        log("KVM_CONFIRM_OK")
+        return True
 
 
 def playback_timeout_seconds(audio_seconds):
@@ -345,6 +375,8 @@ def main(args):
         cleanup_error=None
         priority_interrupt=False
         unavailable_dismissed=False
+        use_kvm=False
+        kvm_available=False
         try:
             state=call_state()
             if state=="GUI_LOCKED" and not pathlib.Path(KVM_PYTHON).is_file():
@@ -357,14 +389,21 @@ def main(args):
             # and BEFORE issuing any FaceTime URL. Do not play silent audio.
             permission_output,_=guarded(
                 [sys.executable,str(DIR/"facetime-permissions.py")],
-                33,run_id,"FaceTime automation permissions")
+                55,run_id,"FaceTime automation permissions")
             try:
                 permission=json.loads(permission_output.strip().splitlines()[-1])
             except (ValueError,IndexError,TypeError) as exc:
                 raise RuntimeError("PERMISSION_CHECK_INVALID") from exc
-            if permission.get("ok") is not True or permission.get("mode") != state:
+            if (permission.get("ok") is not True or permission.get("mode") != state
+                    or permission.get("audio_permissions_verified") is not True
+                    or permission.get("backend") not in ("ax","kvm")):
                 raise RuntimeError("PERMISSION_CHECK_FAILED")
-            log("PERMISSIONS_OK mode="+state)
+            use_kvm=permission["backend"]=="kvm"
+            kvm_available=bool(permission.get("kvm_configured")) or use_kvm
+            log("PERMISSIONS_OK mode="+state+" backend="+permission["backend"]+
+                " microphone=authorized full_keyboard_access="+str(permission.get("full_keyboard_access")))
+            if permission.get("ax_code") not in (None,"PERMISSIONS_OK"):
+                log("AX_PREFLIGHT_FALLBACK reason="+str(permission["ax_code"]))
             with tempfile.TemporaryDirectory(prefix="facetime-call-fast-") as folder:
                 audio=str(pathlib.Path(folder)/"voice.aiff")
                 device=None
@@ -403,7 +442,7 @@ def main(args):
                     ensure_input()
                 state=refresh_gui_state(state)
                 txn.update(run_id,"PREFLIGHT")
-                if state=="GUI_LOCKED":
+                if kvm_available or state=="GUI_LOCKED":
                     # Reconcile old pending cards BEFORE opening a new URL,
                     # regardless of stale journal stage, with a fixed budget
                     # and stable empty-screen quiescence.
@@ -417,11 +456,10 @@ def main(args):
                     txn.update(run_id,"PREFLIGHT")
                 else:
                     txn.check(run_id)
-                    if txn.needs_recovery(previous):
-                        # AX state is a snapshot, not proof that the old call ended.
-                        status,elapsed=guarded([SCRIPT,"--status"],15,run_id,"AX recovery status")
-                        if "STATE=NO_CALL_UI" not in status:
-                            raise RuntimeError("UNLOCKED_GUI_RECOVERY_REQUIRED "+status[-120:])
+                    native_idle(run_id)
+                    status,elapsed=guarded([SCRIPT,"--status"],15,run_id,"AX recovery status")
+                    if "STATE=NO_CALL_UI" not in status:
+                        raise RuntimeError("UNLOCKED_GUI_RECOVERY_REQUIRED "+status[-120:])
                 output,seconds=guarded(
                     ["/usr/bin/python3",DISPLAY_WAKE_HELPER,"--ensure-awake"],30,
                     run_id,"display preflight")
@@ -435,7 +473,8 @@ def main(args):
                 dial_requested=True
                 dial_start=dt.datetime.now()
                 log("DIAL_START")
-                if state=="GUI_LOCKED":
+                if use_kvm or state=="GUI_LOCKED":
+                    use_kvm=True
                     guarded(["/usr/bin/open","-a","FaceTime",f"facetime-audio://{TARGET}"],
                             13,run_id,"FaceTime URL request")
                     log("DIAL_REQUESTED")
@@ -447,8 +486,7 @@ def main(args):
                 else:
                     # This internal command checks the active transaction token
                     # and never starts a separate outgoing call transaction.
-                    guarded([SCRIPT,"--_dial-ax"],28,run_id,"AX confirmed dial",
-                            env={"FACETIME_INTERNAL_RUN_ID":run_id})
+                    use_kvm=ax_dial_with_fallback(run_id,opt.confirm_timeout,kvm_available)
                     confirmed=True
                     log("DIAL_REQUESTED")
                 if opt.dial_only:
@@ -471,10 +509,10 @@ def main(args):
                             # On the lockscreen a previous unavailable card can
                             # reappear after dialing; never let it preempt a fresh
                             # CallServices connection. Inspect on disconnect/deadline.
-                            unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED" else False)
+                            unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED" and not use_kvm else False)
                             if unavailable:
                                 log("CALL_UNAVAILABLE_DETECTED")
-                                if state=="GUI_LOCKED":
+                                if use_kvm or state=="GUI_LOCKED":
                                     dismiss_locked_unavailable_popup(run_id)
                                 else:
                                     dismiss_unavailable_popup(run_id)
@@ -492,11 +530,11 @@ def main(args):
                                 for _ in range(3 if state=="GUI_LOCKED" else 6):
                                     txn.check(run_id)
                                     state=refresh_gui_state(state)
-                                    unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED"
+                                    unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED" and not use_kvm
                                                  else locked_unavailable_popup_state(run_id))
                                     if unavailable:
                                         log("CALL_UNAVAILABLE_DETECTED")
-                                        if state=="GUI_LOCKED":
+                                        if use_kvm or state=="GUI_LOCKED":
                                             dismiss_locked_unavailable_popup(run_id)
                                         else:
                                             dismiss_unavailable_popup(run_id)
@@ -518,11 +556,11 @@ def main(args):
                         time.sleep(.15)
                     if not detected:
                         state=refresh_gui_state(state)
-                        unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED"
+                        unavailable=(unavailable_popup_state() if state=="GUI_UNLOCKED" and not use_kvm
                                      else locked_unavailable_popup_state(run_id))
                         if unavailable:
                             log("CALL_UNAVAILABLE_DETECTED")
-                            if state=="GUI_LOCKED":
+                            if use_kvm or state=="GUI_LOCKED":
                                 dismiss_locked_unavailable_popup(run_id)
                             else:
                                 dismiss_unavailable_popup(run_id)
@@ -555,7 +593,7 @@ def main(args):
                     txn.check(run_id)
                     txn.update(run_id,"HANGING_UP")
                     log("HANGUP_START")
-                    verified_hangup(run_id,opt.hangup_timeout,state)
+                    verified_hangup(run_id,opt.hangup_timeout,state,use_kvm,kvm_available)
                     hangup_verified=True
                     log("HANGUP_OK")
                 except txn.Interrupted as exc:

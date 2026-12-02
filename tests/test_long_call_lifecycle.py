@@ -23,7 +23,7 @@ class LongLifecycleTests(unittest.TestCase):
         hangups=[]
         def fake_guarded(command, timeout, run_id, label, env=None, connection_since=None):
             if command[0]==sys.executable and command[1].endswith("facetime-permissions.py"):
-                return json.dumps({"ok":True,"mode":"GUI_UNLOCKED"}), 0.1
+                return json.dumps({"ok":True,"mode":"GUI_UNLOCKED","backend":"ax","audio_permissions_verified":True,"kvm_configured":False}), 0.1
             if command[0]==sys.executable and command[1].endswith("facetime-tts.py"):
                 output=Path(command[command.index("--output")+1])
                 output.write_bytes(b"FORM"+b"a"*2000)
@@ -32,6 +32,8 @@ class LongLifecycleTests(unittest.TestCase):
                     "voice":"German_FriendlyMan","speed":1.1,"audio_seconds":310.0}),0.1
             if command[0]=="/usr/bin/python3" and command[1].endswith("facetime-display-wake.py"):
                 return "DISPLAY_READY",0.1
+            if command[0]==mod.KVM_PYTHON and "native-idle" in command:return "NATIVE_IDLE_VERIFIED",0.1
+            if command[0]==mod.SCRIPT and "--status" in command:return "STATE=NO_CALL_UI",0.1
             if command[0]==mod.SCRIPT and "--_dial-ax" in command:
                 return "DIAL_REQUESTED",0.1
             if command[0]==mod.FFMPEG and "-audio_device_index" in command:

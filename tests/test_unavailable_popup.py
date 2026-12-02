@@ -52,10 +52,11 @@ class UnavailableNotificationTests(unittest.TestCase):
             fast, "guarded", side_effect=[
                 ("UNAVAILABLE_DISMISS_CLICK_SENT", 0.2),
                 ("STATE=UNAVAILABLE target=test-recipient@example.invalid", 0.2),
-                ("STATE=NO_CALL_UI target=test-recipient@example.invalid", 0.2)
+                ("STATE=NO_CALL_UI target=test-recipient@example.invalid", 0.2),
+                ("NATIVE_IDLE_VERIFIED", 0.2)
             ]) as guarded, patch.object(fast.time, "sleep"):
             fast.dismiss_unavailable_popup("fake-run")
-        self.assertEqual(guarded.call_count, 3)
+        self.assertEqual(guarded.call_count, 4)
         self.assertEqual(guarded.call_args_list[0].args[0][-1], "dismiss-unavailable")
 
     def test_dismiss_fails_closed_if_ui_remains(self):

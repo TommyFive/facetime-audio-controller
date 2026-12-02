@@ -73,10 +73,14 @@ def main():
     if args.permissions and sys.platform=="darwin":
         try:
             result=subprocess.run([sys.executable,str(ROOT/"facetime-permissions.py")],
-                                  capture_output=True,text=True,timeout=35)
+                                  capture_output=True,text=True,timeout=58)
             data=json.loads(result.stdout)
             check("automation permissions",result.returncode==0 and data.get("ok") is True,
                   str(data.get("code","UNKNOWN"))+": "+str(data.get("message","")))
+            check("microphone authorization",data.get("audio_permissions_verified") is True,
+                  str(data.get("microphone_status","unknown"))+" (invoking process; no recording)")
+            check("UI backend",data.get("backend") in ("ax","kvm"),
+                  "backend="+str(data.get("backend"))+"; Full Keyboard Access="+str(data.get("full_keyboard_access"))+"; AX="+str(data.get("ax_code")))
         except (OSError,ValueError,subprocess.TimeoutExpired):
             check("automation permissions",False,"Permission probe failed; verify the invoking process TCC privileges.")
         # Optional KVM must also work when the GUI is currently unlocked.

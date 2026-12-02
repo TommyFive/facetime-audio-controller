@@ -15,6 +15,34 @@ def complete(code=0,out="",err=""):
     return subprocess.CompletedProcess([],code,out,err)
 
 class FaceTimePermissionTests(unittest.TestCase):
+    def setUp(self):
+        for name,value in (("microphone_status","authorized"),("full_keyboard_access",True),("kvm_configured",False)):
+            mock=patch.object(module,name,return_value=value);mock.start();self.addCleanup(mock.stop)
+
+    def test_microphone_not_authorized_blocks_before_ax_or_kvm(self):
+        for status in ("not_determined","denied","restricted","unknown"):
+            with self.subTest(status=status),patch.object(module,"microphone_status",return_value=status),patch.object(module.subprocess,"run",return_value=complete(out="GUI_UNLOCKED\n")) as run:
+                result=module.probe()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"],"MICROPHONE_PERMISSION_"+status.upper())
+                self.assertFalse(result["audio_permissions_verified"])
+                run.assert_called_once()
+
+    def test_fka_off_prefers_kvm(self):
+        with patch.object(module,"full_keyboard_access",return_value=False),patch.object(module,"kvm_configured",return_value=True),patch.object(module,"KVM_PYTHON",ROOT/"facetime-permissions.py"),patch.object(module,"KVM",ROOT/"facetime-permissions.py"),patch.object(module.subprocess,"run",side_effect=[complete(out="GUI_UNLOCKED\n"),complete(out='KVM_UI_RESULT {"status":"NONE"}\n')]) as run:
+            result=module.probe()
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["backend"],"kvm")
+            self.assertEqual(result["ax_code"],"FULL_KEYBOARD_ACCESS_DISABLED")
+            self.assertEqual(run.call_count,2)
+
+    def test_ax_timeout_uses_configured_kvm(self):
+        with patch.object(module,"kvm_configured",return_value=True),patch.object(module,"KVM_PYTHON",ROOT/"facetime-permissions.py"),patch.object(module,"KVM",ROOT/"facetime-permissions.py"),patch.object(module.subprocess,"run",side_effect=[complete(out="GUI_UNLOCKED\n"),subprocess.TimeoutExpired("ax",12),complete(out='KVM_UI_RESULT {"status":"NONE"}\n')]):
+            result=module.probe()
+            self.assertEqual(result["backend"],"kvm")
+            self.assertEqual(result["ax_code"],"PERMISSION_CHECK_TIMEOUT")
+
+
     def test_unlocked_accessibility_granted(self):
         with patch.object(module.subprocess,"run",side_effect=[
             complete(out="GUI_UNLOCKED\n"),complete(out="4\n")]) as run:
