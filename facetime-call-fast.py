@@ -452,7 +452,11 @@ def main(args):
                                    previous.get("stage")=="RECOVERY_REQUIRED"
                                    and previous.get("url_may_have_been_sent") is True
                                    and str(previous.get("last_error","")).startswith("ANSWER_TIMEOUT;")))
-                    kvm(["recover"],115,"NanoKVM bounded recovery",run_id)
+                    if os.environ.get("FACETIME_SCHEDULED") == "1":
+                        native_idle(run_id)
+                        kvm(["preflight"], 45, "read-only visual preflight", run_id)
+                    else:
+                        kvm(["recover"],115,"NanoKVM bounded recovery",run_id)
                     txn.update(run_id,"PREFLIGHT")
                 else:
                     txn.check(run_id)
@@ -466,6 +470,8 @@ def main(args):
                 for line in output.strip().splitlines():log("DISPLAY "+line)
                 if refresh_gui_state(state)!=state:
                     raise RuntimeError('GUI_CHANGED_BEFORE_DIAL; NO_URL_SENT')
+                if os.environ.get("FACETIME_SCHEDULED") == "1":
+                    native_idle(run_id)
                 # Journal the intent BEFORE issuing a side effect: interruption
                 # after this point may require recovery even on URL failure.
                 txn.update(run_id,"DIAL_REQUESTED",url_may_have_been_sent=True)

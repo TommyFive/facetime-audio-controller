@@ -306,6 +306,9 @@ case "$mode" in
     /usr/bin/python3 "$PRIORITY" recover ;;
   --call)
     (( $# > 0 )) || { usage >&2; exit 64; }
+    if [[ "$1" == --request-id ]]; then
+      exec "${KVM_PYTHON}" "$DIR/facetime-mcp-server.py" "$@"
+    fi
     call_standard "$@" ;;
   *)
     print -u2 "ERROR: unknown mode: $mode"

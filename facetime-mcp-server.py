@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from mcp.server import MCPServer
+import facetime_scheduler as scheduler
 
 ROOT = Path(__file__).resolve().parent
 from facetime_runtime import state_dir,recipient
@@ -215,7 +216,7 @@ def _journal(call):
 def facetime_capabilities() -> dict[str, Any]:
     """Read safe local FaceTime MCP capabilities and operational constraints."""
     return dict(target="fixed_owner_identity", transport="stdio", controller="legacy_shell",
-                call_modes=["call","call_start_status"], actions=["call","call_start","call_status","call_wait","call_cancel","status","hangup","speak","health"],
+                call_modes=["call","call_start_status"], actions=["queue","call","call_start","call_status","call_wait","call_cancel","status","hangup","speak","health"],
                 tts_providers=["minimax", "macos"], default_speech_speed=1.1,
                 duplicate_prevention="request_id durable 24-hour replay protection",
                 limitations=["FaceTime state is not authenticated via Apple CallServices",
@@ -279,13 +280,18 @@ def facetime_speak(message: str, provider: str = "minimax", speed: float = 1.1,
 def facetime_call(message: str, request_id: str, provider: str = "minimax",
                   speed: float = 1.1, volume: float = 1.0, pitch: int = 0,
                   confirm_timeout: int = 20, answer_timeout: int = 60,
-                  hangup_timeout: int = 24) -> dict[str, Any]:
+                  hangup_timeout: int = 24, busy_policy: str | None = None,
+                  ttl_seconds: int | None = None) -> dict[str, Any]:
     """Place exactly one call to the controller's FIXED owner recipient.
 
     This is a real outgoing FaceTime Audio call. request_id is mandatory and
     replay-protected; never generate another ID when retrying the same intent.
     Successful process exit is NOT independent handset-side audio verification.
     """
+    if scheduler.settings(busy_policy, ttl_seconds)[0] != "reject":
+        return facetime_call_start(message, request_id, provider, speed, volume, pitch,
+                                   confirm_timeout, answer_timeout, hangup_timeout,
+                                   busy_policy, ttl_seconds)
     _validate_text(message,provider)
     _validate_id(request_id)
     _validate_tts(speed, volume, pitch, provider)
@@ -296,9 +302,6 @@ def facetime_call(message: str, request_id: str, provider: str = "minimax",
             "--confirm-timeout", str(confirm_timeout),
             "--answer-timeout", str(answer_timeout),
             "--hangup-timeout", str(hangup_timeout), message]
-    if _async_path(request_id).exists():
-        return _result("call",ok=False,state="duplicate_suppressed",
-                       code="DUPLICATE_ASYNC_REQUEST",request_id=request_id)
     fingerprint = __import__("hashlib").sha256(json.dumps(args).encode()).hexdigest()
     def reserve(db):
         prior = db.get(request_id)
@@ -308,6 +311,20 @@ def facetime_call(message: str, request_id: str, provider: str = "minimax",
                                request_id=request_id), False
             return _result("call", ok=False, state="duplicate_suppressed",
                            code="DUPLICATE_REQUEST", request_id=request_id), False
+        rows = scheduler.records(STATE_DIR/"async")
+        for row in rows:
+            if row.get("request_id") == request_id:
+                if row.get("fingerprint") != fingerprint:
+                    return _result("call", ok=False, state="rejected",
+                                   code="REQUEST_ID_CONFLICT", request_id=request_id), False
+                if row.get("state") == "queued":
+                    position = scheduler.waiting(rows).index(row) + 1
+                    return dict(**scheduler.summary(row, position), ok=True), False
+                return _async_status(request_id), False
+        if (any(row.get("state") in scheduler.ACTIVE | {"queued"} for row in rows)
+                or any(item.get("state") == "reserved" for item in db.values())):
+            return _result("call", ok=False, state="busy", code="LOCK_BUSY",
+                           request_id=request_id), False
         db[request_id] = dict(created=time.time(), fingerprint=fingerprint,
                               state="reserved")
         return None, True
@@ -320,7 +337,11 @@ def facetime_call(message: str, request_id: str, provider: str = "minimax",
     # Conservative at-most-once: even if outcome failed, same ID is never re-dialed.
     def update(db):
         if request_id in db:
-            db[request_id]["state"] = outcome["state"]
+            if outcome.get("code") == "LOCK_BUSY":
+                del db[request_id]
+            else:
+                db[request_id].update(state=outcome["state"], completed_at=time.time(),
+                                      hangup_verified=outcome.get("hangup_verified", False))
         return None, True
     _journal(update)
     return outcome
@@ -337,9 +358,21 @@ def _async_status(request_id: str) -> dict[str, Any]:
     except (ValueError,OSError):
         return _result("call_status",ok=False,state="unknown",
                        code="STATE_UNREADABLE",request_id=request_id)
+    if data.get("state") == "queued":
+        for item in scheduler.inspect()["queued"]:
+            if item["request_id"] == request_id:
+                return dict(**item, ok=False)
+        data=json.loads(_async_path(request_id).read_text())
     # No private speech text or API keys are persisted into status.
+    if data.get("state") in scheduler.ACTIVE and data.get("controller_run_id"):
+        try:
+            transaction = json.loads(CONTROLLER_JOURNAL.read_text())
+            if transaction["run_id"] == data["controller_run_id"]:
+                data["stage"] = transaction["stage"]
+        except (KeyError, ValueError, OSError):
+            pass
     return {key:data.get(key) for key in (
-        "request_id","state","ok","started_at","updated_at","deadline_at",
+        "request_id","state","stage","ok","started_at","updated_at","deadline_at",
         "completed_at","hangup_verified","call_connected_observed",
         "tts_provider_used","tts_fallback","error","cleanup","controller_exit")}
 
@@ -347,7 +380,8 @@ def _async_status(request_id: str) -> dict[str, Any]:
 def facetime_call_start(message: str, request_id: str, provider: str = "minimax",
                         speed: float = 1.1, volume: float = 1.0, pitch: int = 0,
                         confirm_timeout: int = 20, answer_timeout: int = 60,
-                        hangup_timeout: int = 24) -> dict[str, Any]:
+                        hangup_timeout: int = 24, busy_policy: str | None = None,
+                        ttl_seconds: int | None = None) -> dict[str, Any]:
     """Start a detached, idempotent fixed-recipient call; returns immediately.
 
     Poll facetime_call_status to confirm playback, completion and verified
@@ -364,6 +398,8 @@ def facetime_call_start(message: str, request_id: str, provider: str = "minimax"
           "--confirm-timeout",str(confirm_timeout),
           "--answer-timeout",str(answer_timeout),
           "--hangup-timeout",str(hangup_timeout),message]
+    mode, size, ttl, delay = scheduler.settings(busy_policy, ttl_seconds)
+    busy = scheduler.probe() if mode == "drop_if_busy" else None
     fingerprint=hashlib.sha256(json.dumps(args).encode()).hexdigest()
     STATE_DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
     ASYNC_DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -377,22 +413,34 @@ def facetime_call_start(message: str, request_id: str, provider: str = "minimax"
                 if existing.get("fingerprint") != fingerprint:
                     return _result("call_start",ok=False,state="rejected",
                                    code="REQUEST_ID_CONFLICT",request_id=request_id)
+                if existing.get("state") == "queued":
+                    jobs = scheduler.waiting(scheduler.records(ASYNC_DIR))
+                    for i, row in enumerate(jobs, 1):
+                        if row["request_id"] == request_id:
+                            return dict(**scheduler.summary(row, i), ok=True)
                 return _async_status(request_id)
             # A previous synchronous MCP call can have reserved this ID.
             synchronous=json.loads(RUNS.read_text()) if RUNS.exists() else {}
             if request_id in synchronous:
+                if synchronous[request_id]["fingerprint"] != fingerprint:
+                    return _result("call_start", ok=False, state="rejected",
+                                   code="REQUEST_ID_CONFLICT",request_id=request_id)
                 return _result("call_start",ok=False,state="duplicate_suppressed",
                                code="DUPLICATE_REQUEST",request_id=request_id)
-            # Refuse another call while another async request is in progress.
-            for file in ASYNC_DIR.glob("*.json"):
-                try:
-                    other=json.loads(file.read_text())
-                    if other.get("state") in ("starting","running"):
-                        return _result("call_start",ok=False,state="busy",
-                                       code="ASYNC_CALL_IN_PROGRESS",request_id=request_id)
-                except (ValueError,OSError):
-                    return _result("call_start",ok=False,state="unknown",
-                                   code="ASYNC_STATE_UNREADABLE",request_id=request_id)
+            rows = scheduler.records(ASYNC_DIR)
+            if mode == "queue":
+                return scheduler.enqueue(request_id, fingerprint, args, rows, size, ttl)
+            if (any(r.get("state") in scheduler.ACTIVE | {"queued"} for r in rows)
+                    or any(r.get("state") == "reserved" for r in synchronous.values())):
+                busy = "ASYNC_CALL_IN_PROGRESS"
+            if busy:
+                if mode == "drop_if_busy":
+                    scheduler.worker.atomic(request_id, dict(request_id=request_id,
+                        fingerprint=fingerprint, state="dropped", ok=False, error=busy,
+                        completed_at=time.time()))
+                    return _async_status(request_id)
+                return _result("call_start",ok=False,state="busy",code=busy,
+                               request_id=request_id)
             input_file=ASYNC_DIR/(request_id+".input")
             with input_file.open("x") as stream:
                 os.chmod(input_file,0o600)
@@ -447,7 +495,7 @@ def facetime_call_wait(request_id: str, wait_seconds: int = 45) -> dict[str, Any
     deadline=time.monotonic()+wait_seconds
     while True:
         result=_async_status(request_id)
-        if result.get("state") not in ("starting","running"):
+        if result.get("state") not in ("queued","starting","running"):
             return result
         if time.monotonic()>=deadline:
             return result
@@ -457,6 +505,10 @@ def facetime_call_wait(request_id: str, wait_seconds: int = 45) -> dict[str, Any
 def facetime_call_cancel(request_id: str) -> dict[str, Any]:
     """Cancel an active async call using guarded, target-verified priority hangup."""
     _validate_id(request_id)
+    if _async_path(request_id).exists() and _async_status(request_id).get("state") == "queued":
+        scheduler.inspect(cancel=request_id)
+        # A competing claim is not permission to hang up the active call.
+        return _async_status(request_id)
     current=_async_status(request_id)
     if current.get("state") not in ("starting","running"):
         return current
@@ -480,5 +532,32 @@ def facetime_call_cancel(request_id: str) -> dict[str, Any]:
                 request_id=request_id,state=outcome.get("state"),
                 code=outcome.get("code"),controller_output=outcome.get("controller_output"))
 
+@mcp.tool()
+def facetime_queue(clear: bool = False) -> dict[str, Any]:
+    """List pending calls without speech. Explicit clear cancels only waiting jobs."""
+    return scheduler.inspect(clear=clear)
+
+
+def scheduled_cli():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--request-id", required=True)
+    parser.add_argument("--busy-policy", choices=sorted(scheduler.POLICIES))
+    parser.add_argument("--ttl-seconds", type=int)
+    parser.add_argument("--tts-provider", default="minimax")
+    parser.add_argument("--tts-speed", type=float, default=1.1)
+    parser.add_argument("--tts-volume", type=float, default=1.0)
+    parser.add_argument("--tts-pitch", type=int, default=0)
+    parser.add_argument("message")
+    args = parser.parse_args()
+    result = facetime_call_start(args.message, args.request_id, args.tts_provider,
+                                 args.tts_speed, args.tts_volume, args.tts_pitch,
+                                 busy_policy=args.busy_policy, ttl_seconds=args.ttl_seconds)
+    print(json.dumps(result))
+    return 0 if result.get("ok") or result.get("state") in scheduler.ACTIVE else 1
+
+
+if __name__ == "__main__" and "--request-id" in sys.argv[1:]:
+    raise SystemExit(scheduled_cli())
 if __name__ == "__main__":
     mcp.run(transport="stdio")

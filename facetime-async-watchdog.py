@@ -79,3 +79,7 @@ def check():
     return results
 if __name__=="__main__":
     for item in check():print(*item,flush=True)
+    if STATE.exists():
+        import facetime_scheduler as scheduler
+        if scheduler.inspect()["queued"]:
+            scheduler.wake()
