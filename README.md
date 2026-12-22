@@ -101,3 +101,5 @@ facetime-controller stats --since 2026-11-01 --json
 Owner-only records are stored outside the repository in
 `~/.local/state/facetime-controller/usage.jsonl` (mode 0600, parent 0700).
 The report is read-only. See [usage journal and CLI](docs/usage-journal.md).
+
+See [scheduled call policies](docs/scheduler.md) for opt-in FIFO admission.

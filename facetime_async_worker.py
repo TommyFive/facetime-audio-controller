@@ -48,23 +48,23 @@ def cleanup(reason):
                     exit_code=r.returncode,reason=reason)
     except (OSError,subprocess.TimeoutExpired) as exc:
         return dict(attempted=True,verified=False,reason=reason,error=type(exc).__name__)
-def run(request_id):
+def run(request_id, args=None):
     data=load(request_id)
-    input_path=STATE/(request_id+".input")
-    payload=json.loads(input_path.read_text())
-    input_path.unlink()
-    args=payload["args"]
+    if args is None:
+        input_path=STATE/(request_id+".input")
+        payload=json.loads(input_path.read_text())
+        input_path.unlink()
+        args=payload["args"]
     started=time.monotonic()
-    log_path=STATE/(request_id+".log")
     proc=None
     try:
-        with log_path.open("w") as log:
-            os.chmod(log_path,0o600)
+        with tempfile.TemporaryFile(mode="w+", errors="replace", dir=STATE) as log:
             proc=subprocess.Popen([str(CONTROLLER),*args],
                                   stdin=subprocess.DEVNULL,stdout=log,
                                   stderr=subprocess.STDOUT,start_new_session=True,
                                   cwd=CONTROLLER.parent,
-                                  env={**os.environ,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin"})
+                                  env={**os.environ,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
+                                       "FACETIME_SCHEDULED": "1" if data.get("queued_dispatch") else "0"})
             update(request_id,state="running",worker_pid=os.getpid(),
                    controller_pid=proc.pid,controller_pgid=proc.pid,
                    started_at=time.time(),deadline_at=time.time()+MAX_RUNTIME)
@@ -73,7 +73,9 @@ def run(request_id):
                 if known_run is None:
                     try:
                         journal=json.loads((state_dir()/"journal.json").read_text())
-                        if journal.get("started_at",0)>=data.get("created_at",0)-5 and journal.get("pid") and journal.get("stage") not in ("DONE","IDLE"):
+                        if (journal.get("started_at",0) >= data.get("started_at",0)-1
+                                and journal.get("pid") and os.getpgid(journal["pid"]) == proc.pid
+                                and journal.get("stage") not in ("DONE","IDLE")):
                             known_run=journal.get("run_id")
                             update(request_id,controller_run_id=known_run)
                     except (OSError,ValueError):pass
@@ -81,7 +83,8 @@ def run(request_id):
                     raise TimeoutError("CONTROLLER_WALLCLOCK_TIMEOUT")
                 time.sleep(2)
             rc=proc.returncode
-        raw=log_path.read_text(errors="replace")
+            log.seek(0)
+            raw=log.read()
         call_started="DIAL_START" in raw or "DIAL_REQUESTED" in raw or "CONNECTED event=" in raw
         completed=(rc==0 and "PLAY_END" in raw and "HANGUP_OK" in raw
                    and "CALL_COMPLETED" in raw and "CONNECTED event=" in raw)
@@ -97,14 +100,14 @@ def run(request_id):
         else:
             # The controller may have failed to hang up; do not assume its exit
             # closes a live call. Recheck via verified priority hangup.
-            remediate=cleanup("controller_incomplete") if call_started else dict(attempted=False)
+            remediate=cleanup("controller_incomplete") if call_started and not data.get("queued_dispatch") else dict(attempted=False)
             update(request_id,state="controller_failed",ok=False,
                    hangup_verified=bool(remediate.get("verified")),
                    call_connected_observed="CONNECTED event=" in raw,
                    tts_provider_used=provider,tts_fallback=fallback,
                    controller_exit=rc,cleanup=remediate,completed_at=time.time(),
                    error=next((code for code in (
-                       "MICROPHONE_PERMISSION_NOT_DETERMINED","MICROPHONE_PERMISSION_DENIED",
+                       "LOCK_BUSY","MICROPHONE_PERMISSION_NOT_DETERMINED","MICROPHONE_PERMISSION_DENIED",
                        "MICROPHONE_PERMISSION_RESTRICTED","MICROPHONE_PERMISSION_UNKNOWN",
                        "PERMISSION_CHECK_TIMEOUT","ACCESSIBILITY_PERMISSION_DENIED",
                        "NANOKVM_ACCESS_DENIED","CALL_UNAVAILABLE") if code in raw),
@@ -117,7 +120,7 @@ def run(request_id):
             except subprocess.TimeoutExpired:
                 try:os.killpg(proc.pid,signal.SIGKILL)
                 except ProcessLookupError:pass
-        remediate=cleanup(type(exc).__name__)
+        remediate=dict(attempted=False) if data.get("queued_dispatch") else cleanup(type(exc).__name__)
         update(request_id,state="failed",ok=False,completed_at=time.time(),
                hangup_verified=bool(remediate.get("verified")),
                cleanup=remediate,error=type(exc).__name__)

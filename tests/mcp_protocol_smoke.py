@@ -13,7 +13,7 @@ async def main():
         names = sorted(t.name for t in tools.tools)
         print("MCP_TOOLS", names)
         expected = {"facetime_call", "facetime_call_start", "facetime_call_status",
-                    "facetime_call_wait", "facetime_call_cancel",
+                    "facetime_queue","facetime_call_wait", "facetime_call_cancel",
                     "facetime_capabilities", "facetime_health", "facetime_hangup",
                     "facetime_speak", "facetime_status"}
         assert expected == set(names), names

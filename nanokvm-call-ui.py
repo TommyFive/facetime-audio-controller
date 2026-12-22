@@ -231,6 +231,8 @@ def require_idle_call_center():
                               capture_output=True,text=True,timeout=12)
     except (OSError,subprocess.TimeoutExpired) as exc:
         raise RuntimeError("RECOVERY_CALL_STATE_UNAVAILABLE") from exc
+    if result.returncode==0 and not result.stderr.strip() and result.stdout.strip()=="BUSY":
+        raise RuntimeError("RECOVERY_CALL_STATE_NOT_VERIFIED_IDLE NATIVE_BUSY")
     if result.returncode!=0 or result.stderr.strip() or result.stdout.strip()!="IDLE":
         raise RuntimeError("RECOVERY_CALL_STATE_NOT_VERIFIED_IDLE")
 

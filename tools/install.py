@@ -34,7 +34,7 @@ SOURCE_FILES=[
     "facetime-audio-health.py","facetime-vision-ocr.swift",
     "facetime-tts.py","facetime-say.sh","facetime_txn.py","facetime_usage.py",
     "facetime-priority.py","facetime-mcp-server.py",
-    "facetime-async-watchdog.py","facetime_async_worker.py","nanokvm-mcp-bridge.py",
+    "facetime-async-watchdog.py","facetime_async_worker.py","facetime_scheduler.py","nanokvm-mcp-bridge.py",
     "nanokvm-popup-detector.py","nanokvm-call-ui.py",
     "tts-config.json","requirements.txt",
 ]
