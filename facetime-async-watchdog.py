@@ -82,4 +82,4 @@ if __name__=="__main__":
     if STATE.exists():
         import facetime_scheduler as scheduler
         if scheduler.inspect()["queued"]:
-            scheduler.wake(restart=True)
+            scheduler.wake()

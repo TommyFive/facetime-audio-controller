@@ -106,3 +106,19 @@ class Scheduling(unittest.TestCase):
         for file in worker.STATE.iterdir():
             self.assertEqual(file.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("args", json.loads(file.read_text()))
+
+    def test_sync_reservation_delay_and_recipient_change(self):
+        self.submit("one", "scope-001")
+        with patch.object(worker, "run") as call:
+            api.RUNS.write_text(json.dumps({"sync-001": {"created": time.time(),
+                                                         "state": "reserved"}}))
+            scheduler.dispatch()
+            self.assertEqual(worker.load("scope-001")["reason"], "CONTROLLER_BUSY")
+            api.RUNS.write_text(json.dumps({"sync-001": {"completed_at": time.time(),
+                                                         "state": "call_terminated"}}))
+            scheduler.dispatch()
+            self.assertEqual(worker.load("scope-001")["reason"], "INTER_CALL_DELAY")
+            with patch.dict(os.environ, FACETIME_RECIPIENT="changed@example.invalid"):
+                scheduler.dispatch()
+            self.assertEqual(worker.load("scope-001")["state"], "cancelled")
+            call.assert_not_called()

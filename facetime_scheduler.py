@@ -35,8 +35,8 @@ def settings(policy=None, ttl=None):
     return mode, size, ttl, delay
 
 
-def bound_recipient():
-    return hashlib.sha256(require_recipient().encode()).hexdigest()
+def bound_recipient(value=None):
+    return hashlib.sha256((value or require_recipient()).encode()).hexdigest()
 
 
 def records(folder):
@@ -89,16 +89,18 @@ def inspect(cancel=None, clear=False):
             summary(r, i) for i, r in enumerate(waiting(rows), 1)])
 
 
-def wake(restart=False):
-    if restart and (worker.STATE.parent / "drain.lock").exists():
-        with (worker.STATE.parent / "drain.lock").open("a+") as guard:
-            try:
-                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-    subprocess.Popen([sys.executable, str(Path(__file__).resolve())],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                     stderr=subprocess.DEVNULL, start_new_session=True)
+def wake():
+    # The lock is inherited across exec. Admissions can only launch one drainer.
+    with (worker.STATE.parent / "drain.lock").open("a+") as guard:
+        fd = guard.fileno()
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), str(fd)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd,))
 
 
 def enqueue(request_id, fingerprint, args, rows, size, ttl):
@@ -129,7 +131,7 @@ def probe():
             native = subprocess.run([sys.executable, str(root/"nanokvm-call-ui.py"),
                                      "native-idle"], capture_output=True, timeout=20)
             if native.returncode:
-                return "NATIVE_BUSY" if b"NATIVE_BUSY" in native.stderr else "UNKNOWN"
+                return "NATIVE_BUSY" if b"NATIVE_BUSY" in native.stderr + native.stdout else "UNKNOWN"
             visual = subprocess.run([str(worker.CONTROLLER), "--status"],
                                     capture_output=True, text=True, timeout=35)
             if visual.returncode:
@@ -150,6 +152,14 @@ def probe():
 def delay_reason(rows, delay):
     if any(r.get("state") in ACTIVE for r in rows):
         return "CONTROLLER_BUSY"
+    sync = worker.STATE.parent / "requests.json"
+    if sync.exists():
+        synchronous = json.loads(sync.read_text()).values()
+        if any(time.time() < r.get("completed_at", 0) + delay for r in synchronous):
+            return "INTER_CALL_DELAY"
+        if any(r.get("state") == "reserved" and time.time()-r["created"] < 86400
+               for r in synchronous):
+            return "CONTROLLER_BUSY"
     history = [r for r in rows if r.get("started_at")]
     if history:
         last = max(history, key=lambda r: r["started_at"])
@@ -179,7 +189,8 @@ def dispatch():
         row = jobs[0]
         rid = row["request_id"]
         reason = reason or delay_reason(rows, delay)
-        if settings()[0] != "queue" or row["recipient_digest"] != bound_recipient():
+        recipient = require_recipient()
+        if settings()[0] != "queue" or row["recipient_digest"] != bound_recipient(recipient):
             finish(row, "cancelled")
             return True
         if reason:
@@ -194,26 +205,22 @@ def dispatch():
                    deadline_at=now+worker.MAX_RUNTIME, queued_dispatch=True)
         worker.atomic(rid, row)
     # Claim and payload removal precede all side effects. Never replay a claim.
-    worker.run(rid, args)
+    worker.run(rid, args, recipient)
     return True
 
 
-def drain():
-    lock = worker.STATE.parent / "drain.lock"
-    with lock.open("a+") as guard:
-        os.fchmod(guard.fileno(), 0o600)
+def drain(fd):
+    with os.fdopen(fd, "a+") as guard:
         while True:
-            try:
-                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                # A second worker periodically expires payloads during a long call.
-                if not inspect()["queued"]:
-                    return
+            if dispatch():
                 time.sleep(2)
-        while dispatch():
-            time.sleep(2)
+                continue
+            with admission() as rows:
+                # Serialize the handoff with enqueue so no wakeup gets lost.
+                if not waiting(rows):
+                    guard.close()
+                    return
 
 
 if __name__ == "__main__":
-    drain()
+    drain(int(sys.argv[1]))

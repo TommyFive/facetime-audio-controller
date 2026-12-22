@@ -48,7 +48,7 @@ def cleanup(reason):
                     exit_code=r.returncode,reason=reason)
     except (OSError,subprocess.TimeoutExpired) as exc:
         return dict(attempted=True,verified=False,reason=reason,error=type(exc).__name__)
-def run(request_id, args=None):
+def run(request_id, args=None, recipient=None):
     data=load(request_id)
     if args is None:
         input_path=STATE/(request_id+".input")
@@ -64,6 +64,7 @@ def run(request_id, args=None):
                                   stderr=subprocess.STDOUT,start_new_session=True,
                                   cwd=CONTROLLER.parent,
                                   env={**os.environ,"PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
+                                       **({"FACETIME_RECIPIENT": recipient} if recipient else {}),
                                        "FACETIME_SCHEDULED": "1" if data.get("queued_dispatch") else "0"})
             update(request_id,state="running",worker_pid=os.getpid(),
                    controller_pid=proc.pid,controller_pgid=proc.pid,
